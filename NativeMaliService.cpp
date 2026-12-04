@@ -297,3 +297,15 @@ bool NativeMaliService::clientUsable(const NativeMaliUserClient *client) const
     if(index == clientCount_)return false;
     return started() && !resetFailed_ && clients_[index].usable;
 }
+
+IOReturn NativeMaliService::suspendCores()
+{
+    if(!started_ || !core_)return kIOReturnNotReady;
+    return core_->suspendComputeCores();
+}
+
+IOReturn NativeMaliService::resumeCores()
+{
+    if(!started_ || !core_)return kIOReturnNotReady;
+    return core_->resumeComputeCores();
+}

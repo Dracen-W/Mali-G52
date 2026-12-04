@@ -199,5 +199,7 @@ public:
      * The IOKit glue checks this before dispatching an ABI method; false means
      * kIOReturnNotReady and no hardware access. */
     bool clientUsable(const NativeMaliUserClient *client) const;
+    IOReturn suspendCores();
+    IOReturn resumeCores();
 };
 #endif

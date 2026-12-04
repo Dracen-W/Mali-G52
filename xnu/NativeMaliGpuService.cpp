@@ -43,6 +43,96 @@
 #include "NativeMaliXnuSupport.h"
 
 extern "C" void native_gop_text(unsigned line, const char *text) __attribute__((weak));
+extern "C" int  merlinx_dvfs_current_qos_tier(void) __attribute__((weak));
+extern "C" void merlinx_dvfs_report_gpu_window(uint64_t now_ns, uint64_t busy_ns,
+    uint64_t total_ns, uint64_t idle_streak_ns, int peak_qos,
+    bool *out_want_power_gate) __attribute__((weak));
+
+#ifndef CONFIG_XNU_DW_GPUFREQ_IDLE_GATE_MS
+#define CONFIG_XNU_DW_GPUFREQ_IDLE_GATE_MS 50
+#endif
+
+namespace {
+struct MaliPmState {
+    uint64_t windowStartNs = 0;
+    uint64_t busyNs        = 0;
+    uint64_t lastActiveNs  = 0;
+    int      peakQos       = -1;
+    bool     coresGated    = false;
+    bool     pmEnabled     = true;
+    bool     pmChecked     = false;
+};
+static MaliPmState gMaliPm;
+
+static uint64_t maliNowNs()
+{
+    uint64_t abs = 0, ns = 0;
+    clock_get_uptime(&abs);
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns;
+}
+
+static bool maliPmEnabled()
+{
+    if(!gMaliPm.pmChecked) {
+        unsigned v = 1;
+        if(PE_parse_boot_argn("mali-pm", &v, sizeof(v))) gMaliPm.pmEnabled = (v != 0);
+        gMaliPm.pmChecked = true;
+    }
+    return gMaliPm.pmEnabled;
+}
+
+static void maliPmBeforeSubmit(NativeMaliService &dev)
+{
+    const uint64_t now = maliNowNs();
+    if(gMaliPm.windowStartNs == 0) gMaliPm.windowStartNs = now;
+    if(gMaliPm.coresGated) {
+        if(dev.resumeCores() == kIOReturnSuccess) gMaliPm.coresGated = false;
+    }
+    const int qos = merlinx_dvfs_current_qos_tier ? merlinx_dvfs_current_qos_tier() : 2;
+    if(qos > gMaliPm.peakQos) gMaliPm.peakQos = qos;
+    gMaliPm.lastActiveNs = now;
+}
+
+static void maliPmAfterSubmit(NativeMaliService &dev, uint64_t submitStartNs)
+{
+    const uint64_t now = maliNowNs();
+    if(now > submitStartNs) gMaliPm.busyNs += (now - submitStartNs);
+    gMaliPm.lastActiveNs = now;
+    const uint64_t total = (now > gMaliPm.windowStartNs) ? (now - gMaliPm.windowStartNs) : 0ULL;
+    if(total >= UINT64_C(50000000)) {
+        bool wantGate = false;
+        if(merlinx_dvfs_report_gpu_window)
+            merlinx_dvfs_report_gpu_window(now, gMaliPm.busyNs, total, 0ULL,
+                gMaliPm.peakQos, &wantGate);
+        gMaliPm.windowStartNs = now;
+        gMaliPm.busyNs = 0;
+        gMaliPm.peakQos = -1;
+        (void)dev;
+    }
+}
+
+static void maliPmCheckIdle(NativeMaliService &dev)
+{
+    if(!maliPmEnabled() || gMaliPm.lastActiveNs == 0) return;
+    const uint64_t now = maliNowNs();
+    const uint64_t idleNs = (now > gMaliPm.lastActiveNs) ? (now - gMaliPm.lastActiveNs) : 0ULL;
+    const uint64_t total  = (now > gMaliPm.windowStartNs) ? (now - gMaliPm.windowStartNs) : 0ULL;
+    if(total < UINT64_C(50000000)) return;
+    bool wantGate = (idleNs >= UINT64_C(CONFIG_XNU_DW_GPUFREQ_IDLE_GATE_MS) * UINT64_C(1000000));
+    if(merlinx_dvfs_report_gpu_window) {
+        merlinx_dvfs_report_gpu_window(now, gMaliPm.busyNs, total, idleNs,
+            gMaliPm.peakQos, &wantGate);
+    }
+    if(wantGate && !gMaliPm.coresGated) {
+        if(dev.suspendCores() == kIOReturnSuccess) gMaliPm.coresGated = true;
+    }
+    gMaliPm.windowStartNs = now;
+    gMaliPm.busyNs = 0;
+    gMaliPm.peakQos = -1;
+}
+} // namespace
+
 
 namespace {
 
@@ -1028,6 +1118,8 @@ IOReturn NativeMaliGpuClient::action(OSObject *target, void *,
                 static_cast<const NativeMaliAbiWaitFence *>(arguments->structureInput);
             if(req->timeout_ns != 0)
                 status = client->waitFenceYielding(service, req->fence, req->timeout_ns);
+            if(status == kIOReturnSuccess)
+                maliPmCheckIdle(service->device());
             else
                 status = session->core.dispatch(arguments->selector,
                     arguments->structureInput, arguments->structureInputSize,
@@ -1060,9 +1152,13 @@ IOReturn NativeMaliGpuClient::action(OSObject *target, void *,
                     status = client->waitFenceYielding(service, ownFence, kSlotWaitBudgetNs);
                     continue;
                 }
+                maliPmBeforeSubmit(service->device());
+                const uint64_t submitT0 = maliNowNs();
                 status = session->core.dispatch(arguments->selector,
                     arguments->structureInput, arguments->structureInputSize,
                     arguments->structureOutput, arguments->structureOutputSize);
+                if(status == kIOReturnSuccess)
+                    maliPmAfterSubmit(service->device(), submitT0);
                 if(status != kIOReturnBusy)break;
                 /* Another client (e.g. SpringBoard / mediaserverd) currently
                  * owns the hardware slot: release sessionLock() and yield so
