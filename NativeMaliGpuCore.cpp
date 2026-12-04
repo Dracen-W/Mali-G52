@@ -477,9 +477,10 @@ IOReturn NativeMaliGpuCore::powerOff()
 
 IOReturn NativeMaliGpuCore::suspendComputeCores()
 {
+    if(!prepared())return kIOReturnNotReady;
     if(!kWriteAuthorized)return kIOReturnUnsupported;
     if(!observationValid_ || !resetDone_)return kIOReturnNotReady;
-    const IOReturn gate = power_ ? power_->requireAccess() : kIOReturnNotReady;
+    const IOReturn gate = power_->gpuReadable();
     if(gate != kIOReturnSuccess)return gate;
 
     uint32_t l2 = 0, shader = 0, tiler = 0;
@@ -488,15 +489,15 @@ IOReturn NativeMaliGpuCore::suspendComputeCores()
 
     IOReturn first = kIOReturnSuccess;
     if(shader) {
-        IOReturn st = writeWord(gpu_, NativeMaliRegs::ShaderPwroffLo, shader);
+        IOReturn st = writeWord(gpu_, SHADER_PWROFF_LO, shader);
         if(st == kIOReturnSuccess)
-            st = powerWait(NativeMaliRegs::ShaderPwrtransLo, 0, ShaderOffPollUs, OffTimeoutUs);
+            st = powerWait(SHADER_PWRTRANS_LO, 0, ShaderOffPollUs, OffTimeoutUs);
         if(first == kIOReturnSuccess && st != kIOReturnSuccess)first = st;
     }
     if(tiler) {
-        IOReturn st = writeWord(gpu_, NativeMaliRegs::TilerPwroffLo, tiler);
+        IOReturn st = writeWord(gpu_, TILER_PWROFF_LO, tiler);
         if(st == kIOReturnSuccess)
-            st = powerWait(NativeMaliRegs::TilerPwrtransLo, 0, TilerOffPollUs, OffTimeoutUs);
+            st = powerWait(TILER_PWRTRANS_LO, 0, TilerOffPollUs, OffTimeoutUs);
         if(first == kIOReturnSuccess && st != kIOReturnSuccess)first = st;
     }
     return first;
@@ -504,9 +505,10 @@ IOReturn NativeMaliGpuCore::suspendComputeCores()
 
 IOReturn NativeMaliGpuCore::resumeComputeCores()
 {
+    if(!prepared())return kIOReturnNotReady;
     if(!kWriteAuthorized)return kIOReturnUnsupported;
     if(!observationValid_ || !resetDone_)return kIOReturnNotReady;
-    const IOReturn gate = power_ ? power_->requireAccess() : kIOReturnNotReady;
+    const IOReturn gate = power_->gpuReadable();
     if(gate != kIOReturnSuccess)return gate;
 
     uint32_t l2 = 0, shader = 0, tiler = 0;
@@ -514,15 +516,15 @@ IOReturn NativeMaliGpuCore::resumeComputeCores()
     if(masks != kIOReturnSuccess)return masks;
 
     if(shader) {
-        IOReturn st = writeWord(gpu_, NativeMaliRegs::ShaderPwronLo, shader);
+        IOReturn st = writeWord(gpu_, SHADER_PWRON_LO, shader);
         if(st != kIOReturnSuccess)return st;
-        st = powerWait(NativeMaliRegs::ShaderReadyLo, shader, ShaderPowerPollUs, ShaderPowerTimeoutUs);
+        st = powerWait(SHADER_READY_LO, shader, ShaderPowerPollUs, ShaderPowerTimeoutUs);
         if(st != kIOReturnSuccess)return st;
     }
     if(tiler) {
-        IOReturn st = writeWord(gpu_, NativeMaliRegs::TilerPwronLo, tiler);
+        IOReturn st = writeWord(gpu_, TILER_PWRON_LO, tiler);
         if(st != kIOReturnSuccess)return st;
-        st = powerWait(NativeMaliRegs::TilerReadyLo, tiler, TilerPowerPollUs, TilerPowerTimeoutUs);
+        st = powerWait(TILER_READY_LO, tiler, TilerPowerPollUs, TilerPowerTimeoutUs);
         if(st != kIOReturnSuccess)return st;
     }
     return kIOReturnSuccess;

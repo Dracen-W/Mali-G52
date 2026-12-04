@@ -300,12 +300,12 @@ bool NativeMaliService::clientUsable(const NativeMaliUserClient *client) const
 
 IOReturn NativeMaliService::suspendCores()
 {
-    if(!started_ || !core_)return kIOReturnNotReady;
-    return core_->suspendComputeCores();
+    if(!bringup_.started())return kIOReturnNotReady;
+    return bringup_.gpuCore().suspendComputeCores();
 }
 
 IOReturn NativeMaliService::resumeCores()
 {
-    if(!started_ || !core_)return kIOReturnNotReady;
-    return core_->resumeComputeCores();
+    if(!bringup_.started())return kIOReturnNotReady;
+    return bringup_.gpuCore().resumeComputeCores();
 }
