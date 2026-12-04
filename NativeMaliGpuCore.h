@@ -189,6 +189,11 @@ public:
      * path can quiesce blocks that were never brought up. */
     IOReturn powerOff();
 
+    /* Idle core gating: power down Shader + Tiler while keeping L2 & MMU
+     * address-space state live for sub-millisecond resume without reset. */
+    IOReturn suspendComputeCores();
+    IOReturn resumeComputeCores();
+
 private:
     /* panfrost_gpu_init_quirks() (panfrost_gpu.c:117-180) for the one model
      * this driver accepts. G52 r1p0 has HW_FEATURE_IDVS_GROUP_SIZE
