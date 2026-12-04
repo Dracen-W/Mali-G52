@@ -119,7 +119,7 @@ static void maliPmCheckIdle(NativeMaliService &dev)
     const uint64_t idleNs = (now > gMaliPm.lastActiveNs) ? (now - gMaliPm.lastActiveNs) : 0ULL;
     const uint64_t total  = (now > gMaliPm.windowStartNs) ? (now - gMaliPm.windowStartNs) : 0ULL;
     if(total < UINT64_C(50000000)) return;
-    bool wantGate = (idleNs >= UINT64_C(CONFIG_XNU_DW_GPUFREQ_IDLE_GATE_MS) * UINT64_C(1000000));
+    bool wantGate = (idleNs >= static_cast<uint64_t>(CONFIG_XNU_DW_GPUFREQ_IDLE_GATE_MS) * UINT64_C(1000000));
     if(merlinx_dvfs_report_gpu_window) {
         merlinx_dvfs_report_gpu_window(now, gMaliPm.busyNs, total, idleNs,
             gMaliPm.peakQos, &wantGate);
