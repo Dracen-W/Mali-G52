@@ -1063,12 +1063,12 @@ IOReturn NativeMaliGpuClient::waitFenceYielding(NativeMaliGpuService *service,
     absolutetime_to_nanoseconds(startAbs, &startNs);
     /* Two-stage spin before falling back to IOSleep(1):
      *   - 0..500 us:    10 us poll (catches fast vertex/tiler/small passes immediately)
-     *   - 500..2500 us: 50 us poll (catches typical 1-2.5 ms UI fragment passes without
+     *   - 500..8000 us: 50 us poll (catches 1-8 ms App Switcher / blur UI passes without
      *                   paying XNU's multi-ms timer-coalesced IOSleep(1) wakeup latency)
-     *   - >2500 us:     IOSleep(1) so genuinely heavy jobs yield the CPU cleanly.
+     *   - >8000 us:     IOSleep(1) so genuinely heavy jobs yield the CPU cleanly.
      * sessionLock() is always released between polls so concurrent Metal clients run freely. */
     const uint64_t fastSpinNs = UINT64_C(500000);
-    const uint64_t medSpinNs = UINT64_C(2500000);
+    const uint64_t medSpinNs = UINT64_C(8000000);
 
     for(;;) {
         Session *session = session_;
