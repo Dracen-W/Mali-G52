@@ -10,7 +10,6 @@
 | `mesa-panfrost/v7.xml` | Bifrost v7 描述符位布局 | 项目所有者 2026-10-25 提供，原路径 `src/panfrost/genxml/v7.xml` | MIT（Collabora 等） | 入库，哈希见 `PINNED.md` |
 | `mesa-panfrost/pan_jc.h` | job chain 构造与 header 字段 | 同上，原路径 `src/panfrost/lib/pan_jc.h` | MIT | 入库，哈希见 `PINNED.md` |
 | `mtk-android/` | 2635 个文件的厂商内核子集（SPM/MT6768、gpufreq、clk-mt6768、pmic/mt6358、pwrap、dts 等） | 项目所有者 2026-10-24 提供的 `other reference/mtk-src.tar`（56 MiB） | MediaTek + GPL-2.0 混合 | **不入库**（`.gitignore`）；只作参考，不参与编译 |
-| `device/merlin.fdt` | 这台手机合并后的完整 FDT（含 dtbo overlay），252 KB | 所有者从设备上 dump（`other reference/others/merlin.fdt`） | 板级数据，非代码 | 入库 |
 | `device/iomem.txt` | 设备上的 `/proc/iomem` | 同上 | 设备输出 | 入库 |
 | `device/mali_dmesg.txt` | 设备上厂商 mali 驱动的 probe 日志（11 行） | 同上（`other reference/grab_out/mali_dmesg.txt`） | 设备输出 | 入库 |
 | `PINNED.md` | 代码类来源的哈希与「哪些还没拿到」 | 本仓库 | GPL-2.0-only | 入库 |
@@ -36,7 +35,6 @@
 | 路径 | 说明 |
 | --- | --- |
 | `NativeAdreno-reference/` | Adreno740（原 NativeAdreno，MIT，Copyright NativeAdreno contributors，固定在 5c8c1453c67d6ef6b10ec43ab1f8fc570a2f33e1）的参考副本，学习结构/接口/测试风格。已 gitignore，不入库，不参与编译。 |
-| `tests/data/mt6768.dtb` | 这台手机的设备树，**解析器测试的输入**。板级数据，入库，哈希在 `tests/data/SHA256SUMS`。它比 `device/merlin.fdt` 小，因为我们只把解析需要的部分带进了仓库。 |
 | `other reference/` | 所有原始素材（tar、img、dump、mesa 原件）。已 gitignore；`third_party/` 里的副本才是被引用的那份。 |
 
 ## 还缺什么（拿不到就不猜）
