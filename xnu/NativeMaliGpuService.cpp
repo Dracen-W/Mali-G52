@@ -46,6 +46,7 @@
 #include "NativeMaliXnuSupport.h"
 
 extern "C" void native_gop_text(unsigned line, const char *text) __attribute__((weak));
+extern "C" void merlinx_usb_log_line(const char *fmt, ...) __attribute__((weak));
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge,
     void (*handler)(void *), void *context, uint32_t *readback,
     uint64_t *router) __attribute__((weak));
@@ -453,10 +454,16 @@ void NativeMaliGpuService::armJobIrq()
 void NativeMaliGpuService::noteIrqWakeup()
 {
     ++irq_wakeups_;
-    if(!irq_first_logged_) {
+    if(!irq_first_logged_ || (irq_wakeups_ % 500ULL) == 0ULL) {
         irq_first_logged_ = true;
-        IOLog("NativeMali: JOB IRQ wakeup active (intid=%u count=%llu)\n",
-            kMaliJobSpiIntid, static_cast<unsigned long long>(irqCount()));
+        const unsigned long long cnt = static_cast<unsigned long long>(irqCount());
+        const unsigned long long wks = static_cast<unsigned long long>(irq_wakeups_);
+        IOLog("NativeMali: JOB IRQ wakeup active (intid=%u count=%llu wakeups=%llu)\n",
+            kMaliJobSpiIntid, cnt, wks);
+        if(merlinx_usb_log_line) {
+            merlinx_usb_log_line("[MALI-IRQ] wakeup active intid=%u count=%llu wakeups=%llu\n",
+                kMaliJobSpiIntid, cnt, wks);
+        }
     }
 }
 
@@ -505,6 +512,11 @@ void NativeMaliGpuService::setupJobIrq()
     IOLog("NativeMali: JOB IRQ attached intid=%u intpol=%08x->%08x gic_rb=%04x router=%llx\n",
         kMaliJobSpiIntid, before, after, readback,
         static_cast<unsigned long long>(router));
+    if(merlinx_usb_log_line) {
+        merlinx_usb_log_line("[MALI-IRQ] attached intid=%u intpol=%08x->%08x gic_rb=%04x router=%llx\n",
+            kMaliJobSpiIntid, before, after, readback,
+            static_cast<unsigned long long>(router));
+    }
 #endif
 }
 
