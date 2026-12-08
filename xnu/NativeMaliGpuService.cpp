@@ -40,6 +40,7 @@
 #include "NativeMaliBoard.h"
 #include "NativeMaliGpuCore.h"
 #include "NativeMaliPower.h"
+#include "NativeMaliRegs.h"
 #include "NativeMaliService.h"
 #include "NativeMaliUserClient.h"
 #include "NativeMaliXnuSupport.h"
@@ -454,8 +455,7 @@ void NativeMaliGpuService::noteIrqWakeup()
     ++irq_wakeups_;
     if(!irq_first_logged_) {
         irq_first_logged_ = true;
-        IOLog("NativeMali: JOB IRQ wakeup active (intid=%u count=%llu)
-",
+        IOLog("NativeMali: JOB IRQ wakeup active (intid=%u count=%llu)\n",
             kMaliJobSpiIntid, static_cast<unsigned long long>(irqCount()));
     }
 }
@@ -463,27 +463,23 @@ void NativeMaliGpuService::noteIrqWakeup()
 void NativeMaliGpuService::setupJobIrq()
 {
 #if !CONFIG_XNU_DW_MALIG52_IRQ
-    IOLog("NativeMali: JOB IRQ disabled by config (polling mode)
-");
+    IOLog("NativeMali: JOB IRQ disabled by config (polling mode)\n");
     return;
 #else
     unsigned irqArg = 1;
     PE_parse_boot_argn("mali-irq", &irqArg, sizeof(irqArg));
     if(irqArg == 0) {
-        IOLog("NativeMali: JOB IRQ disabled by boot-arg mali-irq=0 (polling mode)
-");
+        IOLog("NativeMali: JOB IRQ disabled by boot-arg mali-irq=0 (polling mode)\n");
         return;
     }
     if(!armcpu_spi_attach || !gpu_base_) {
-        IOLog("NativeMali: armcpu_spi_attach unavailable (polling mode)
-");
+        IOLog("NativeMali: armcpu_spi_attach unavailable (polling mode)\n");
         return;
     }
     volatile uint8_t *intpolPage = nullptr;
     if(mapFixedWindow(kIntpolPageBase, kIntpolPageBytes, &intpol_map_,
         &intpolPage) != kIOReturnSuccess || !intpolPage) {
-        IOLog("NativeMali: intpol window map failed (polling mode)
-");
+        IOLog("NativeMali: intpol window map failed (polling mode)\n");
         return;
     }
     /* Flip MT6768 intpol polarity for Mali SPIs 274..278 (active-low -> active-high)
@@ -501,14 +497,12 @@ void NativeMaliGpuService::setupJobIrq()
     const IOReturn rc = armcpu_spi_attach(kMaliJobSpiIntid, /*edge=*/false,
         &NativeMaliGpuService::jobIrqHandler, this, &readback, &router);
     if(rc != kIOReturnSuccess) {
-        IOLog("NativeMali: armcpu_spi_attach(%u) failed 0x%x (polling mode)
-",
+        IOLog("NativeMali: armcpu_spi_attach(%u) failed 0x%x (polling mode)\n",
             kMaliJobSpiIntid, rc);
         return;
     }
     irq_ready_ = true;
-    IOLog("NativeMali: JOB IRQ attached intid=%u intpol=%08x->%08x gic_rb=%04x router=%llx
-",
+    IOLog("NativeMali: JOB IRQ attached intid=%u intpol=%08x->%08x gic_rb=%04x router=%llx\n",
         kMaliJobSpiIntid, before, after, readback,
         static_cast<unsigned long long>(router));
 #endif
@@ -524,8 +518,7 @@ void NativeMaliGpuService::teardownJobIrq()
     }
     if(armcpu_spi_mask)
         (void)armcpu_spi_mask(kMaliJobSpiIntid, /*masked=*/true);
-    IOLog("NativeMali: JOB IRQ masked (count=%llu wakeups=%llu)
-",
+    IOLog("NativeMali: JOB IRQ masked (count=%llu wakeups=%llu)\n",
         static_cast<unsigned long long>(irqCount()),
         static_cast<unsigned long long>(irq_wakeups_));
 }
