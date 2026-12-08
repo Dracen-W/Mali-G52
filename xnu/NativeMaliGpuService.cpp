@@ -27,10 +27,12 @@
  */
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/task.h>
 #include <string.h>
 
@@ -43,6 +45,10 @@
 #include "NativeMaliXnuSupport.h"
 
 extern "C" void native_gop_text(unsigned line, const char *text) __attribute__((weak));
+extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge,
+    void (*handler)(void *), void *context, uint32_t *readback,
+    uint64_t *router) __attribute__((weak));
+extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak));
 extern "C" int  merlinx_dvfs_current_qos_tier(void) __attribute__((weak));
 extern "C" void merlinx_dvfs_report_gpu_window(uint64_t now_ns, uint64_t busy_ns,
     uint64_t total_ns, uint64_t idle_streak_ns, int peak_qos,
@@ -50,6 +56,10 @@ extern "C" void merlinx_dvfs_report_gpu_window(uint64_t now_ns, uint64_t busy_ns
 
 #ifndef CONFIG_XNU_DW_GPUFREQ_IDLE_GATE_MS
 #define CONFIG_XNU_DW_GPUFREQ_IDLE_GATE_MS 50
+#endif
+
+#ifndef CONFIG_XNU_DW_MALIG52_IRQ
+#define CONFIG_XNU_DW_MALIG52_IRQ 1
 #endif
 
 namespace {
@@ -188,6 +198,16 @@ constexpr uint64_t kMfgcfgBase = 0x13000000;
 constexpr uint64_t kPwrapBase = 0x1000D000;
 constexpr uint64_t kPowerWindowBytes = 0x1000;
 
+/* MT6768 intpol-controller@0 (mediatek,mt6577-sysirq, reg = 0x0c53a650 0x50).
+ * Mali-G52 SPIs 274..278 (GPU, MMU, JOB, EVENT, PWR) are active-low in DT
+ * (IRQ_TYPE_LEVEL_LOW = 8). GIC-500 SPIs are active-high, so we invert bits
+ * 18..22 (0x007C0000) in intpol word 8 (0x0c53a650 + 8*4 = 0x0c53a670). */
+constexpr uint64_t kIntpolPageBase   = 0x0C53A000;
+constexpr uint64_t kIntpolPageBytes  = 0x1000;
+constexpr uint32_t kIntpolMaliOffset = 0x670;       /* 0x650 + (274/32)*4 */
+constexpr uint32_t kIntpolMaliMask   = 0x007C0000u; /* bits 18..22 (SPI 274..278) */
+constexpr uint32_t kMaliJobSpiIntid  = 32u + 276u;  /* GIC INTID 308 = JOB IRQ */
+
 bool advertisesMali(IOService *provider)
 {
     OSObject *property = provider ? provider->getProperty("compatible") : nullptr;
@@ -252,10 +272,21 @@ class NativeMaliGpuService final : public IOAcceleratorES {
     IOMemoryMap *topckgen_map_ = nullptr;
     IOMemoryMap *mfgcfg_map_ = nullptr;
     IOMemoryMap *pwrap_map_ = nullptr;
+    IOMemoryMap *intpol_map_ = nullptr;
+    volatile uint8_t *gpu_base_ = nullptr;
     NativeMaliGpuClient *clients_[NativeMaliServiceMaxClients]{};
     IOLock *lock_ = nullptr;
     bool ready_ = false;
+    bool irq_ready_ = false;
+    bool irq_first_logged_ = false;
+    uint32_t irq_event_ = 0;
+    volatile uint64_t irq_seq_ = 0;
+    volatile uint64_t irq_count_ = 0;
+    uint64_t irq_wakeups_ = 0;
 
+    static void jobIrqHandler(void *context);
+    void setupJobIrq();
+    void teardownJobIrq();
     void releaseWindows();
 
 public:
@@ -276,6 +307,12 @@ public:
         return device_.observation();
     }
     bool ready() const { return ready_; }
+    bool irqReady() const { return irq_ready_; }
+    uint64_t irqSeq() const { return __atomic_load_n(&irq_seq_, __ATOMIC_ACQUIRE); }
+    uint64_t irqCount() const { return __atomic_load_n(&irq_count_, __ATOMIC_RELAXED); }
+    void armJobIrq();
+    void noteIrqWakeup();
+    void *irqEvent() { return &irq_event_; }
     bool attachSession(NativeMaliGpuClient *client);
     void detachSession(NativeMaliGpuClient *client);
 };
@@ -382,6 +419,115 @@ void NativeMaliGpuService::releaseWindows()
     if(topckgen_map_) { topckgen_map_->release(); topckgen_map_ = nullptr; }
     if(mfgcfg_map_) { mfgcfg_map_->release(); mfgcfg_map_ = nullptr; }
     if(pwrap_map_) { pwrap_map_->release(); pwrap_map_ = nullptr; }
+    if(intpol_map_) { intpol_map_->release(); intpol_map_ = nullptr; }
+    gpu_base_ = nullptr;
+}
+
+void NativeMaliGpuService::jobIrqHandler(void *context)
+{
+    NativeMaliGpuService *self = static_cast<NativeMaliGpuService *>(context);
+    volatile uint8_t *gpu = self ? self->gpu_base_ : nullptr;
+    if(!gpu)return;
+    const uint32_t stat = *reinterpret_cast<volatile uint32_t *>(gpu + JOB_INT_STAT);
+    if(stat == 0)return;
+    /* Mask JOB_INT_MASK immediately so the level-triggered line de-asserts
+     * without clearing JOB_INT_RAWSTAT (NativeMaliJobSlot still reads and
+     * clears RAWSTAT under sessionLock() in waitForCompletion()). */
+    *reinterpret_cast<volatile uint32_t *>(gpu + JOB_INT_MASK) = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    __atomic_add_fetch(&self->irq_count_, 1u, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&self->irq_seq_, 1u, __ATOMIC_RELEASE);
+    if(self->lock_)
+        IOLockWakeup(self->lock_, &self->irq_event_, /*oneThread=*/false);
+}
+
+void NativeMaliGpuService::armJobIrq()
+{
+    if(!irq_ready_ || !gpu_base_)return;
+    *reinterpret_cast<volatile uint32_t *>(gpu_base_ + JOB_INT_MASK) =
+        NativeMaliAllJobInterrupts;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void NativeMaliGpuService::noteIrqWakeup()
+{
+    ++irq_wakeups_;
+    if(!irq_first_logged_) {
+        irq_first_logged_ = true;
+        IOLog("NativeMali: JOB IRQ wakeup active (intid=%u count=%llu)
+",
+            kMaliJobSpiIntid, static_cast<unsigned long long>(irqCount()));
+    }
+}
+
+void NativeMaliGpuService::setupJobIrq()
+{
+#if !CONFIG_XNU_DW_MALIG52_IRQ
+    IOLog("NativeMali: JOB IRQ disabled by config (polling mode)
+");
+    return;
+#else
+    unsigned irqArg = 1;
+    PE_parse_boot_argn("mali-irq", &irqArg, sizeof(irqArg));
+    if(irqArg == 0) {
+        IOLog("NativeMali: JOB IRQ disabled by boot-arg mali-irq=0 (polling mode)
+");
+        return;
+    }
+    if(!armcpu_spi_attach || !gpu_base_) {
+        IOLog("NativeMali: armcpu_spi_attach unavailable (polling mode)
+");
+        return;
+    }
+    volatile uint8_t *intpolPage = nullptr;
+    if(mapFixedWindow(kIntpolPageBase, kIntpolPageBytes, &intpol_map_,
+        &intpolPage) != kIOReturnSuccess || !intpolPage) {
+        IOLog("NativeMali: intpol window map failed (polling mode)
+");
+        return;
+    }
+    /* Flip MT6768 intpol polarity for Mali SPIs 274..278 (active-low -> active-high)
+     * while JOB_INT_MASK is still 0, so the GIC line is quiescent during attach. */
+    *reinterpret_cast<volatile uint32_t *>(gpu_base_ + JOB_INT_MASK) = 0;
+    volatile uint32_t *intpolReg =
+        reinterpret_cast<volatile uint32_t *>(intpolPage + kIntpolMaliOffset);
+    const uint32_t before = *intpolReg;
+    *intpolReg = before | kIntpolMaliMask;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint32_t after = *intpolReg;
+
+    uint32_t readback = 0;
+    uint64_t router = 0;
+    const IOReturn rc = armcpu_spi_attach(kMaliJobSpiIntid, /*edge=*/false,
+        &NativeMaliGpuService::jobIrqHandler, this, &readback, &router);
+    if(rc != kIOReturnSuccess) {
+        IOLog("NativeMali: armcpu_spi_attach(%u) failed 0x%x (polling mode)
+",
+            kMaliJobSpiIntid, rc);
+        return;
+    }
+    irq_ready_ = true;
+    IOLog("NativeMali: JOB IRQ attached intid=%u intpol=%08x->%08x gic_rb=%04x router=%llx
+",
+        kMaliJobSpiIntid, before, after, readback,
+        static_cast<unsigned long long>(router));
+#endif
+}
+
+void NativeMaliGpuService::teardownJobIrq()
+{
+    if(!irq_ready_)return;
+    irq_ready_ = false;
+    if(gpu_base_) {
+        *reinterpret_cast<volatile uint32_t *>(gpu_base_ + JOB_INT_MASK) = 0;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    if(armcpu_spi_mask)
+        (void)armcpu_spi_mask(kMaliJobSpiIntid, /*masked=*/true);
+    IOLog("NativeMali: JOB IRQ masked (count=%llu wakeups=%llu)
+",
+        static_cast<unsigned long long>(irqCount()),
+        static_cast<unsigned long long>(irq_wakeups_));
 }
 
 IOService *NativeMaliGpuService::probe(IOService *provider, SInt32 *score)
@@ -450,9 +596,8 @@ bool NativeMaliGpuService::start(IOService *provider)
         stop(provider);
         return false;
     }
-    gpu_window_.bind(
-        reinterpret_cast<volatile uint8_t *>(gpu_map_->getVirtualAddress()),
-        static_cast<size_t>(gpu_map_->getLength()));
+    gpu_base_ = reinterpret_cast<volatile uint8_t *>(gpu_map_->getVirtualAddress());
+    gpu_window_.bind(gpu_base_, static_cast<size_t>(gpu_map_->getLength()));
     if(!gpu_window_.bound()) {
         maliMark("MALI E6 va");
         IOLog("NativeMali: GPU window has no virtual address\n");
@@ -608,6 +753,7 @@ bool NativeMaliGpuService::start(IOService *provider)
     if(teardown != kIOReturnSuccess)
         IOLog("NativeMali: bring-up rollback reported 0x%x\n", teardown);
 
+    setupJobIrq();
     ready_ = true;
     setProperty("MetalPluginName", "NativeMaliMetal");
     setProperty("MetalPluginClassName", "NativeMaliMetalDevice");
@@ -634,6 +780,7 @@ void NativeMaliGpuService::stop(IOService *provider)
     }
     IOLockLock(lock_);
     ready_ = false;
+    teardownJobIrq();
     for(auto &slot : clients_)
         if(slot) {
             const IOReturn status = slot->shutdownLocked();
@@ -1067,6 +1214,12 @@ IOReturn NativeMaliGpuClient::waitFenceYielding(NativeMaliGpuService *service,
      *                   paying XNU's multi-ms timer-coalesced IOSleep(1) wakeup latency)
      *   - >8000 us:     IOSleep(1) so genuinely heavy jobs yield the CPU cleanly.
      * sessionLock() is always released between polls so concurrent Metal clients run freely. */
+    /* When MT6768 JOB IRQ is attached, do a brief 100 us fast-spin for tiny
+     * vertex/tiler passes, then sleep cleanly on IOLockSleepDeadline() with a
+     * 2 ms safety cap so the thread wakes immediately on JOB_INT_STAT without
+     * burning CPU (and can never hang even if an IRQ were lost). */
+    const uint64_t irqFastSpinNs = UINT64_C(100000);
+    const uint64_t irqSafetyCapNs = UINT64_C(2000000);
     const uint64_t fastSpinNs = UINT64_C(500000);
     const uint64_t medSpinNs = UINT64_C(8000000);
 
@@ -1086,8 +1239,26 @@ IOReturn NativeMaliGpuClient::waitFenceYielding(NativeMaliGpuService *service,
         const uint64_t elapsedNs = nowNs - startNs;
         if(elapsedNs >= timeoutNs)return kIOReturnTimeout;
 
+        if(service->irqReady() && elapsedNs >= irqFastSpinNs) {
+            const uint64_t seqBefore = service->irqSeq();
+            service->armJobIrq();
+            if(service->irqSeq() != seqBefore) {
+                service->noteIrqWakeup();
+                continue;
+            }
+            const uint64_t remNs = timeoutNs - elapsedNs;
+            const uint64_t sleepNs = remNs < irqSafetyCapNs ? remNs : irqSafetyCapNs;
+            uint64_t deltaAbs = 0;
+            nanoseconds_to_absolutetime(sleepNs, &deltaAbs);
+            const int waitRes = IOLockSleepDeadline(service->sessionLock(),
+                service->irqEvent(), nowAbs + deltaAbs, THREAD_UNINT);
+            if(waitRes == THREAD_AWAKENED || service->irqSeq() != seqBefore)
+                service->noteIrqWakeup();
+            continue;
+        }
+
         IOLockUnlock(service->sessionLock());
-        if(elapsedNs < fastSpinNs)
+        if(elapsedNs < (service->irqReady() ? irqFastSpinNs : fastSpinNs))
             IODelay(10);
         else if(elapsedNs < medSpinNs)
             IODelay(50);
