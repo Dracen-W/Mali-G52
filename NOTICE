@@ -26,15 +26,18 @@ Third-party material
    and span walking, the cache-maintenance sequence, the BO view cache) and are
    derived from it in that sense.
 
-2. Linux kernel: drivers/gpu/drm/panfrost/, drivers/iommu/io-pgtable-arm.c,
+2. Linux kernel: drivers/gpu/drm/panfrost/ (including panfrost_devfreq.c),
+   drivers/iommu/io-pgtable-arm.c, drivers/irqchip/irq-mtk-sysirq.c,
    include/uapi/drm/panfrost_drm.h, Documentation/devicetree/bindings/gpu/
    arm,mali-bifrost.yaml
    SPDX-License-Identifier: GPL-2.0 / GPL-2.0-only (per file)
    Reference copy: third_party/linux-panfrost/ (verbatim, not built, keeps its
    own SPDX headers and copyrights; byte-identical to torvalds/linux at commit
    9944dd07f3cf7b6c19d65c2585147887ca06677c).
-   Source of every register offset, bit definition and page-table format used
-   here; each converted value names the file and function it came from. Pinned in
+   Source of every register offset, bit definition, page-table format,
+   devfreq GPU busy/idle accounting model (panfrost_devfreq.c), and MT6768
+   intpol polarity register layout (irq-mtk-sysirq.c) used here; each converted
+   value or mechanism names the file and function it came from. Pinned in
    third_party/PINNED.md.
 
 3. Mesa (MIT)

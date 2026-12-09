@@ -7,7 +7,8 @@
 
 | Source | License | Location | Role | Committed |
 | --- | --- | --- | --- | --- |
-| Linux `panfrost` + `io-pgtable-arm` | GPL-2.0 / GPL-2.0-only | `third_party/linux-panfrost/` | GPU register offsets/bits, GPU ID discovery, LPAE page-table format, JM slot registers | Yes (verbatim) |
+| Linux `panfrost` + `io-pgtable-arm` | GPL-2.0 / GPL-2.0-only | `third_party/linux-panfrost/` | GPU register offsets/bits, GPU ID discovery, LPAE page-table format, JM slot registers, `panfrost_devfreq.c` busy/idle accounting model | Yes (verbatim) |
+| Linux `irq-mtk-sysirq` (`drivers/irqchip/irq-mtk-sysirq.c`) | GPL-2.0-only | Upstream `torvalds/linux` | MT6768 `intpol` (`0x0c53a650`) polarity inversion for active-low Mali SPIs 274..278 | Reference only |
 | Mesa `panfrost` (`v7.xml`, `pan_jc.h`) | MIT | `third_party/mesa-panfrost/` | Bifrost v7 job/descriptor layout | Yes (verbatim) |
 | `UniXNU/Adreno740` (formerly `NativeAdreno`) | MIT | Reference only (`5c8c1453c67d6ef6b10ec43ab1f8fc570a2f33e1`) | Module boundaries (`Board`/`Vm`/`Power`), `IOReturn` error conventions, ABI & host-test shape | No |
 | MediaTek MT6768 Android Kernel | GPL-2.0 / GPL-2.0-only | `third_party/mtk-android/` (gitignored) | SPM/clock/PMIC offsets, bits, OPP voltages & sequencing (`docs/MTK_SOURCES.md`) | No |

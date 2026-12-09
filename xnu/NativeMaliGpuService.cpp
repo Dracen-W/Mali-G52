@@ -20,10 +20,16 @@
  *
  * Order in start(): map, prepare, start, publish - and refuse to publish when
  * start() did not reach the ready state. With the default write switches
- * (NATIVE_MALI_M2_WRITES/NATIVE_MALI_M3_WRITES == 0) start() returns
+ * (NATIVE_MALI_M2_WRITES/NATIVE_M3_WRITES == 0) start() returns
  * kIOReturnUnsupported after the read-only probe; the probe output is logged and
  * the service is not published. That is the first thing to run on the phone
  * (docs/INTEGRATION.md).
+ *
+ * Linux GPL-2.0-only upstream provenance (see NOTICE & docs/UPSTREAM.md):
+ *   - drivers/gpu/drm/panfrost/panfrost_devfreq.c: GPU hardware busy/idle
+ *     accounting state machine across active job-slot transitions (0<->N).
+ *   - drivers/irqchip/irq-mtk-sysirq.c: MT6768 intpol (0x0c53a650) polarity
+ *     inversion bit layout for active-low Mali SPIs 274..278.
  */
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -65,11 +71,19 @@ extern "C" void merlinx_dvfs_report_gpu_window(uint64_t now_ns, uint64_t busy_ns
 #endif
 
 namespace {
+/* Frame-aligned 16 ms GPU utilization sampling window (~1 frame at 60 Hz).
+ * Modelled after Linux drivers/gpu/drm/panfrost/panfrost_devfreq.c:
+ * accumulate real hardware busy time across inFlight 0<->N transitions rather
+ * than timing the async CPU register-write inside submit(). */
+static constexpr uint64_t kMaliPmWindowNs = UINT64_C(16000000);
+
 struct MaliPmState {
     uint64_t windowStartNs = 0;
+    uint64_t busyStartNs   = 0;
     uint64_t busyNs        = 0;
     uint64_t lastActiveNs  = 0;
     int      peakQos       = -1;
+    bool     gpuBusy       = false;
     bool     coresGated    = false;
     bool     pmEnabled     = true;
     bool     pmChecked     = false;
@@ -94,6 +108,34 @@ static bool maliPmEnabled()
     return gMaliPm.pmEnabled;
 }
 
+static void maliPmFlushWindowLocked(NativeMaliService &dev, uint64_t now)
+{
+    if(gMaliPm.windowStartNs == 0) {
+        gMaliPm.windowStartNs = now;
+        return;
+    }
+    const uint64_t total = (now > gMaliPm.windowStartNs) ? (now - gMaliPm.windowStartNs) : 0ULL;
+    if(total < kMaliPmWindowNs) return;
+
+    const uint64_t idleNs = gMaliPm.gpuBusy
+        ? 0ULL
+        : ((now > gMaliPm.lastActiveNs) ? (now - gMaliPm.lastActiveNs) : 0ULL);
+    const uint64_t clampedBusy = (gMaliPm.busyNs > total) ? total : gMaliPm.busyNs;
+    bool wantGate = (!gMaliPm.gpuBusy &&
+        idleNs >= static_cast<uint64_t>(CONFIG_XNU_DW_GPUFREQ_IDLE_GATE_MS) * UINT64_C(1000000));
+
+    if(merlinx_dvfs_report_gpu_window) {
+        merlinx_dvfs_report_gpu_window(now, clampedBusy, total, idleNs,
+            gMaliPm.peakQos, &wantGate);
+    }
+    if(maliPmEnabled() && !gMaliPm.gpuBusy && wantGate && !gMaliPm.coresGated) {
+        if(dev.suspendCores() == kIOReturnSuccess) gMaliPm.coresGated = true;
+    }
+    gMaliPm.windowStartNs = now;
+    gMaliPm.busyNs = 0;
+    gMaliPm.peakQos = -1;
+}
+
 static void maliPmBeforeSubmit(NativeMaliService &dev)
 {
     const uint64_t now = maliNowNs();
@@ -106,42 +148,49 @@ static void maliPmBeforeSubmit(NativeMaliService &dev)
     gMaliPm.lastActiveNs = now;
 }
 
-static void maliPmAfterSubmit(NativeMaliService &dev, uint64_t submitStartNs)
+/* Always called under service->sessionLock() from maliPublishFencesLocked(). */
+static void maliPmUpdateBusyLocked(NativeMaliService &dev, uint32_t inFlight,
+    uint64_t submitStartNs)
 {
     const uint64_t now = maliNowNs();
-    if(now > submitStartNs) gMaliPm.busyNs += (now - submitStartNs);
-    gMaliPm.lastActiveNs = now;
-    const uint64_t total = (now > gMaliPm.windowStartNs) ? (now - gMaliPm.windowStartNs) : 0ULL;
-    if(total >= UINT64_C(50000000)) {
-        bool wantGate = false;
-        if(merlinx_dvfs_report_gpu_window)
-            merlinx_dvfs_report_gpu_window(now, gMaliPm.busyNs, total, 0ULL,
-                gMaliPm.peakQos, &wantGate);
-        gMaliPm.windowStartNs = now;
-        gMaliPm.busyNs = 0;
-        gMaliPm.peakQos = -1;
-        (void)dev;
+    if(gMaliPm.windowStartNs == 0) gMaliPm.windowStartNs = now;
+
+    if(gMaliPm.gpuBusy && now > gMaliPm.busyStartNs) {
+        gMaliPm.busyNs += (now - gMaliPm.busyStartNs);
+        gMaliPm.busyStartNs = now;
+        gMaliPm.lastActiveNs = now;
     }
+
+    if(inFlight > 0u) {
+        if(!gMaliPm.gpuBusy) {
+            gMaliPm.gpuBusy = true;
+            gMaliPm.busyStartNs = (submitStartNs != 0 && submitStartNs <= now)
+                ? submitStartNs : now;
+        }
+        gMaliPm.lastActiveNs = now;
+    } else {
+        if(!gMaliPm.gpuBusy && submitStartNs != 0 && now > submitStartNs) {
+            /* Job completed synchronously before publish ran: credit its actual span. */
+            gMaliPm.busyNs += (now - submitStartNs);
+        }
+        if(gMaliPm.gpuBusy) {
+            gMaliPm.gpuBusy = false;
+            gMaliPm.lastActiveNs = now;
+        }
+    }
+    maliPmFlushWindowLocked(dev, now);
 }
 
 static void maliPmCheckIdle(NativeMaliService &dev)
 {
     if(!maliPmEnabled() || gMaliPm.lastActiveNs == 0) return;
     const uint64_t now = maliNowNs();
-    const uint64_t idleNs = (now > gMaliPm.lastActiveNs) ? (now - gMaliPm.lastActiveNs) : 0ULL;
-    const uint64_t total  = (now > gMaliPm.windowStartNs) ? (now - gMaliPm.windowStartNs) : 0ULL;
-    if(total < UINT64_C(50000000)) return;
-    bool wantGate = (idleNs >= static_cast<uint64_t>(CONFIG_XNU_DW_GPUFREQ_IDLE_GATE_MS) * UINT64_C(1000000));
-    if(merlinx_dvfs_report_gpu_window) {
-        merlinx_dvfs_report_gpu_window(now, gMaliPm.busyNs, total, idleNs,
-            gMaliPm.peakQos, &wantGate);
+    if(gMaliPm.gpuBusy && now > gMaliPm.busyStartNs) {
+        gMaliPm.busyNs += (now - gMaliPm.busyStartNs);
+        gMaliPm.busyStartNs = now;
+        gMaliPm.lastActiveNs = now;
     }
-    if(wantGate && !gMaliPm.coresGated) {
-        if(dev.suspendCores() == kIOReturnSuccess) gMaliPm.coresGated = true;
-    }
-    gMaliPm.windowStartNs = now;
-    gMaliPm.busyNs = 0;
-    gMaliPm.peakQos = -1;
+    maliPmFlushWindowLocked(dev, now);
 }
 } // namespace
 
@@ -448,7 +497,8 @@ static void maliMaybeWakeDisplay(uint32_t retired)
     }
 }
 
-static void maliPublishFencesLocked(NativeMaliService &dev, bool onSubmit)
+static void maliPublishFencesLocked(NativeMaliService &dev, bool onSubmit,
+    uint64_t submitStartNs = 0)
 {
     uint32_t sub = onSubmit
         ? __atomic_add_fetch(&gMaliFenceSubmitted, 1u, __ATOMIC_RELEASE)
@@ -465,6 +515,7 @@ static void maliPublishFencesLocked(NativeMaliService &dev, bool onSubmit)
         !__atomic_compare_exchange_n(&gMaliFenceRetired, &curRet, newRet,
             false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
     }
+    maliPmUpdateBusyLocked(dev, inFlight, onSubmit ? submitStartNs : 0ULL);
     maliMaybeWakeDisplay(newRet);
 }
 
@@ -1424,8 +1475,7 @@ IOReturn NativeMaliGpuClient::action(OSObject *target, void *,
                     arguments->structureInput, arguments->structureInputSize,
                     arguments->structureOutput, arguments->structureOutputSize);
                 if(status == kIOReturnSuccess) {
-                    maliPublishFencesLocked(service->device(), true);
-                    maliPmAfterSubmit(service->device(), submitT0);
+                    maliPublishFencesLocked(service->device(), true, submitT0);
                 }
                 if(status != kIOReturnBusy)break;
                 /* Another client (e.g. SpringBoard / mediaserverd) currently
