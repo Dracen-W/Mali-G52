@@ -476,6 +476,12 @@ extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired)
     return true;
 }
 
+extern "C" bool native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *detail)
+{
+    (void)detail;
+    return native_adreno_fences(submitted, retired);
+}
+
 extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx), void *ctx)
 {
     __atomic_store_n(&gMaliDisplayWatchArmed, 0u, __ATOMIC_RELEASE);
