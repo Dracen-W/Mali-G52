@@ -425,6 +425,83 @@ void NativeMaliGpuService::releaseWindows()
     gpu_base_ = nullptr;
 }
 
+/* Global monotonic GPU fence counters and display wake hook for
+ * NativeLegacyDisplay::gpuWrote() (CPU-copy scanout sync). */
+static volatile uint32_t gMaliFenceSubmitted = 0;
+static volatile uint32_t gMaliFenceRetired = 0;
+static void (*gMaliDisplayWakeCb)(void *) = nullptr;
+static void *gMaliDisplayWakeCtx = nullptr;
+static volatile uint32_t gMaliDisplayWatchArmed = 0;
+static volatile uint32_t gMaliDisplayWatchTarget = 0;
+
+static void maliMaybeWakeDisplay(uint32_t retired)
+{
+    if(__atomic_load_n(&gMaliDisplayWatchArmed, __ATOMIC_ACQUIRE) == 0u)
+        return;
+    const uint32_t target = __atomic_load_n(&gMaliDisplayWatchTarget, __ATOMIC_RELAXED);
+    if(static_cast<int32_t>(retired - target) < 0)
+        return;
+    if(__atomic_exchange_n(&gMaliDisplayWatchArmed, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        void (*cb)(void *) = __atomic_load_n(&gMaliDisplayWakeCb, __ATOMIC_ACQUIRE);
+        void *ctx = __atomic_load_n(&gMaliDisplayWakeCtx, __ATOMIC_RELAXED);
+        if(cb)cb(ctx);
+    }
+}
+
+static void maliPublishFencesLocked(NativeMaliService &dev, bool onSubmit)
+{
+    uint32_t sub = onSubmit
+        ? __atomic_add_fetch(&gMaliFenceSubmitted, 1u, __ATOMIC_RELEASE)
+        : __atomic_load_n(&gMaliFenceSubmitted, __ATOMIC_ACQUIRE);
+    uint32_t inFlight = 0;
+    for(uint32_t js = 0; js < NativeMaliJobSlotCount; ++js) {
+        const uint32_t em = dev.jobs().latestSeqno(js);
+        const uint32_t co = dev.jobs().completedSeqno(js);
+        if(em > co)inFlight += (em - co);
+    }
+    const uint32_t newRet = (sub >= inFlight) ? (sub - inFlight) : 0u;
+    uint32_t curRet = __atomic_load_n(&gMaliFenceRetired, __ATOMIC_RELAXED);
+    while(static_cast<int32_t>(newRet - curRet) > 0 &&
+        !__atomic_compare_exchange_n(&gMaliFenceRetired, &curRet, newRet,
+            false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+    maliMaybeWakeDisplay(newRet);
+}
+
+extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired)
+{
+    if(!submitted || !retired)return false;
+    *submitted = __atomic_load_n(&gMaliFenceSubmitted, __ATOMIC_ACQUIRE);
+    *retired = __atomic_load_n(&gMaliFenceRetired, __ATOMIC_ACQUIRE);
+    return true;
+}
+
+extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx), void *ctx)
+{
+    __atomic_store_n(&gMaliDisplayWatchArmed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMaliDisplayWakeCtx, ctx, __ATOMIC_RELAXED);
+    __atomic_store_n(&gMaliDisplayWakeCb, cb, __ATOMIC_RELEASE);
+}
+
+extern "C" void native_adreno_arm_display_watch(
+    uint32_t r0Target, uint32_t r1Target, uint32_t globalTarget, bool useSurface)
+{
+    (void)r0Target;
+    (void)r1Target;
+    (void)useSurface;
+    __atomic_store_n(&gMaliDisplayWatchTarget, globalTarget, __ATOMIC_RELAXED);
+    __atomic_store_n(&gMaliDisplayWatchArmed, 1u, __ATOMIC_RELEASE);
+    const uint32_t curRet = __atomic_load_n(&gMaliFenceRetired, __ATOMIC_ACQUIRE);
+    if(static_cast<int32_t>(curRet - globalTarget) >= 0) {
+        maliMaybeWakeDisplay(curRet);
+    }
+}
+
+extern "C" void native_adreno_disarm_display_watch(void)
+{
+    __atomic_store_n(&gMaliDisplayWatchArmed, 0u, __ATOMIC_RELEASE);
+}
+
 void NativeMaliGpuService::jobIrqHandler(void *context)
 {
     NativeMaliGpuService *self = static_cast<NativeMaliGpuService *>(context);
@@ -969,6 +1046,7 @@ IOReturn NativeMaliGpuClient::shutdownLocked()
         IOLog("NativeMali: closeClient failed 0x%x, session kept\n", status);
         return status;
     }
+    maliPublishFencesLocked(service_->device(), false);
     delete session_;
     session_ = nullptr;
     registered_ = false;
@@ -1234,7 +1312,10 @@ IOReturn NativeMaliGpuClient::waitFenceYielding(NativeMaliGpuService *service,
             return kIOReturnNotReady;
         const IOReturn status = session->core.dispatch(
             NativeMaliMethodWaitFence, &pollReq, sizeof(pollReq), nullptr, 0);
-        if(status != kIOReturnTimeout)return status;
+        if(status != kIOReturnTimeout) {
+            maliPublishFencesLocked(service->device(), false);
+            return status;
+        }
         if(timeoutNs == 0)return kIOReturnTimeout;
 
         uint64_t nowAbs = 0;
@@ -1294,12 +1375,15 @@ IOReturn NativeMaliGpuClient::action(OSObject *target, void *,
                 static_cast<const NativeMaliAbiWaitFence *>(arguments->structureInput);
             if(req->timeout_ns != 0)
                 status = client->waitFenceYielding(service, req->fence, req->timeout_ns);
-            if(status == kIOReturnSuccess)
+            if(status == kIOReturnSuccess) {
                 maliPmCheckIdle(service->device());
-            else
+            } else {
                 status = session->core.dispatch(arguments->selector,
                     arguments->structureInput, arguments->structureInputSize,
                     arguments->structureOutput, arguments->structureOutputSize);
+                if(status != kIOReturnTimeout)
+                    maliPublishFencesLocked(service->device(), false);
+            }
         } else if(arguments->selector == NativeMaliMethodSubmit &&
             arguments->structureInput &&
             arguments->structureInputSize == sizeof(NativeMaliAbiSubmit)) {
@@ -1333,8 +1417,10 @@ IOReturn NativeMaliGpuClient::action(OSObject *target, void *,
                 status = session->core.dispatch(arguments->selector,
                     arguments->structureInput, arguments->structureInputSize,
                     arguments->structureOutput, arguments->structureOutputSize);
-                if(status == kIOReturnSuccess)
+                if(status == kIOReturnSuccess) {
+                    maliPublishFencesLocked(service->device(), true);
                     maliPmAfterSubmit(service->device(), submitT0);
+                }
                 if(status != kIOReturnBusy)break;
                 /* Another client (e.g. SpringBoard / mediaserverd) currently
                  * owns the hardware slot: release sessionLock() and yield so
