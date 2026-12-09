@@ -11,8 +11,9 @@
 - **供电、时钟与 GPU DVFS**（`8ee351c`、`cd9ead0`）：完整实现 MT6768 SPM/MTCMOS MFG 电源域上电，通过 MT6358 PMIC Wrapper 将 `MFGPLL` 从启动默认的 `534 MHz`（`VGPU 800 mV` / `VSRAM 900 mV`）升频至 **`849 MHz`（`VGPU 850 mV` / `VSRAM 950 mV`）**，并支持空闲自动门控（`CONFIG_XNU_DW_GPUFREQ_IDLE_GATE_MS = 50`）。
 - **GPU MMU 与内存管理**（`594d548`、`4b916c2`、`9918f7e`、`0a30e49`）：ARMv8 LPAE 48 位一级页表（L3 批量映射优化）、每客户端 4096 槽位 BO 表、零拷贝宿主内存导入（`NativeMaliMethodBoImportHost`，只读页自动回退 `kIODirectionOut`），以及 EL1 物理地址 D-cache 维护（`NativeMaliMethodBoSync`，调用 `clean_dcache64` / `flush_dcache64`）。
 - **Job Manager 与提交流水线**（`65da94a`、`5439091`、`5d3a9c5`、`75e4ccb`、`1f89336`、`f4642c6`）：JS0（片元）/ JS1（顶点+Tiler）无锁增量提交、fence 回收与三段式 `waitFenceYielding`（`0–500 us` 10 us 自旋、`500 us–8 ms` 50 us 自旋、`>8 ms` `IOSleep(1)`）。
+- **中断驱动完成与显示层 Fence 同步**（`5c802ca`、`cd31fe9`、`a8efb46`）：已翻转 MT6768 `intpol`（`0x0c53a650`）中 GIC `JOB` IRQ（`INTID 308` / SPI 276）极性，跑通事件驱动中断唤醒（`[MALI-IRQ] wakeup active intid=308`）；同时导出全局单调 GPU fence 计数（`native_adreno_fences` / `native_adreno_fences_detail`），使 `NativeLegacyDisplay`（`gpuWrote()`）在 OVL0 拷贝扫描前等待 Mali-G52 渲染完成，彻底消除画面撕裂（`sync=600 tmo=0`、`gpu_waits=436/600`）。
 - **配置架构统一**（`cd9ead0`）：全部编译开关统一收敛至 `CONFIG_XNU_DW_*`（参考 `configs/example.config`）。
-- **后续重点**：翻转 MT6768 `intpol`（`0x0c53a650`）中 GIC SPI 276 的中断极性以实现纯中断驱动的 fence 唤醒；审计非一致性总线在 GPU 写回后的 `invalidateForCpu` 路径；探索按需分配/可回收 BO 以缓解 1792 MiB 物理内存压力。
+- **后续重点（Step 4）**：修复 GPU DVFS 触摸提频效率（当前在动画/触摸下仅停留在 `586 MHz` 而未拉升至 `850 MHz`）；审计非一致性总线 GPU→CPU `invalidateForCpu` 覆盖；探索按需分配/可回收 BO 以及多客户端故障恢复压测。
 
 ## 分层架构
 
